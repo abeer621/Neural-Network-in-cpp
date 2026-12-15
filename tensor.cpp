@@ -1,373 +1,436 @@
-#include <iostream>
-#include <string>
-#include <vector>
+#include "tensor.hpp"
 
-using namespace std;
+#include <cmath>
+#include <functional>
+#include <numeric>
+#include <ostream>
+#include <random>
+
+namespace {
+std::mt19937& rng() {
+    static std::mt19937 gen{std::random_device{}()};
+    return gen;
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
 
 template <class T>
-class Tensor {
-    template<typename T>
-    friend ostream& operator<<(ostream& os, const Tensor<T>& t);
+void Tensor<T>::validate_shape(const Shape& shape) {
+    if (shape.empty() || shape.size() > 2)
+        throw std::invalid_argument("Tensor supports only 1D and 2D shapes");
+    for (std::size_t d : shape)
+        if (d == 0) throw std::invalid_argument("Tensor dimensions must be non-zero");
+}
 
-private:
-    vector<T> data;
-    vector<unsigned int> shape;
-    vector<unsigned int> stride;
+template <class T>
+std::size_t Tensor<T>::count(const Shape& shape) {
+    return std::accumulate(shape.begin(), shape.end(), std::size_t{1},
+                           std::multiplies<std::size_t>());
+}
 
-    vector<unsigned int> original_shape;
-    bool is_flattened = false;
+// Row-major strides: the last axis has stride 1, each earlier axis skips a full
+// "row" of everything after it. {2, 3} -> {3, 1}.
+template <class T>
+typename Tensor<T>::Shape Tensor<T>::compute_strides(const Shape& shape) {
+    Shape s(shape.size(), 1);
+    for (std::size_t i = shape.size(); i-- > 1;) s[i - 1] = s[i] * shape[i];
+    return s;
+}
 
-public:
-    Tensor<T>() = default;
+template <class T>
+Tensor<T>::Tensor(Shape shape, std::vector<T> data)
+    : data_(std::move(data)), shape_(std::move(shape)), strides_(compute_strides(shape_)) {}
 
-    Tensor<T>(T data) {
-        this->data.push_back(data);
-        shape.push_back(1);
-        stride.push_back(1);
-    }
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
 
-    Tensor<T>(vector<T> data) {
-        this->data = data;
-        shape.push_back(data.size());
-        stride.push_back(1);
-    }
+template <class T>
+Tensor<T>::Tensor(T value) : data_{value}, shape_{1}, strides_{1} {}
 
-    Tensor<T>(vector<vector<T>> data) {
-        if (data.empty() || data[0].empty())
-            throw invalid_argument("Tensor dimensions must be non-zero");
+template <class T>
+Tensor<T>::Tensor(std::vector<T> values) {
+    if (values.empty()) throw std::invalid_argument("Tensor dimensions must be non-zero");
+    shape_ = {values.size()};
+    strides_ = {1};
+    data_ = std::move(values);
+}
 
-        size_t cols = data[0].size();
-        for (size_t i = 1; i < data.size(); ++i) {
-            if (data[i].size() != cols)
-                throw invalid_argument("All rows must have the same number of columns");
-        }
+template <class T>
+Tensor<T>::Tensor(const std::vector<std::vector<T>>& rows) {
+    if (rows.empty() || rows[0].empty())
+        throw std::invalid_argument("Tensor dimensions must be non-zero");
 
-        for (int i = 0; i < data.size(); i++) {
-            for (int j = 0; j < data[i].size(); j++) {
-                this->data.push_back(data[i][j]);
-            }
-        }
+    const std::size_t cols = rows[0].size();
+    for (const auto& row : rows)
+        if (row.size() != cols)
+            throw std::invalid_argument("All rows must have the same number of columns");
 
-        shape.push_back(data.size());
-        shape.push_back(data[0].size());
-        stride.push_back(data[0].size());
-        stride.push_back(1);
-    }
+    data_.reserve(rows.size() * cols);
+    for (const auto& row : rows) data_.insert(data_.end(), row.begin(), row.end());
 
-    Tensor<T> matmul(const Tensor& og) const {
-        T result = 0;
-        Tensor<T> product;
+    shape_ = {rows.size(), cols};
+    strides_ = compute_strides(shape_);
+}
 
-        if (og.dimension() == 1 && this->dimension() == 1) {
-            if (this->data.size() != og.data.size())
-                throw invalid_argument("Vectors must have the same length");
+template <class T>
+Tensor<T>::Tensor(std::initializer_list<T> values) : Tensor(std::vector<T>(values)) {}
 
-            for (int i = 0; i < this->data.size(); i++) {
-                result += og(i) * (*this)(i);
-            }
+template <class T>
+Tensor<T>::Tensor(std::initializer_list<std::initializer_list<T>> rows)
+    : Tensor(std::vector<std::vector<T>>(rows.begin(), rows.end())) {}
 
-            product = Tensor<T>(result);
-        }
+template <class T>
+Tensor<T> Tensor<T>::full(const Shape& shape, T value) {
+    validate_shape(shape);
+    return Tensor(shape, std::vector<T>(count(shape), value));
+}
 
-        else if (og.dimension() == 1 && this->dimension() == 2) {
-            vector<T> productdata(this->getshape()[0], 0);
+template <class T>
+Tensor<T> Tensor<T>::zeros(const Shape& shape) {
+    return full(shape, T(0));
+}
 
-            if (og.getshape()[0] != this->getshape()[1])
-                throw invalid_argument("Inner dimensions must match for matmul");
+template <class T>
+Tensor<T> Tensor<T>::ones(const Shape& shape) {
+    return full(shape, T(1));
+}
 
-            for (unsigned int j = 0; j < this->getshape()[0]; j++) {
-                for (unsigned int k = 0; k < og.getshape()[0]; k++) {
-                    productdata[j] += (*this)(j, k) * og(k);
-                }
-            }
+template <class T>
+void Tensor<T>::seed(unsigned value) {
+    rng().seed(value);
+}
 
-            product = Tensor<T>(productdata);
-        }
+template <class T>
+Tensor<T> Tensor<T>::random_uniform(const Shape& shape, T lo, T hi) {
+    validate_shape(shape);
+    if (!(lo < hi)) throw std::invalid_argument("random_uniform requires lo < hi");
+    std::uniform_real_distribution<T> dist(lo, hi);
+    std::vector<T> values(count(shape));
+    for (T& x : values) x = dist(rng());
+    return Tensor(shape, std::move(values));
+}
 
-        else if (og.dimension() == 2 && this->dimension() == 1) {
-            vector<T> productdata(og.getshape()[1], 0);
+template <class T>
+Tensor<T> Tensor<T>::xavier(std::size_t fan_in, std::size_t fan_out) {
+    validate_shape({fan_in, fan_out});
+    const T limit = std::sqrt(T(6) / T(fan_in + fan_out));
+    return random_uniform({fan_in, fan_out}, -limit, limit);
+}
 
-            if (og.getshape()[0] != this->getshape()[0])
-                throw invalid_argument("Inner dimensions must match for matmul");
+template <class T>
+Tensor<T> Tensor<T>::he(std::size_t fan_in, std::size_t fan_out) {
+    validate_shape({fan_in, fan_out});
+    std::normal_distribution<T> dist(T(0), std::sqrt(T(2) / T(fan_in)));
+    std::vector<T> values(fan_in * fan_out);
+    for (T& x : values) x = dist(rng());
+    return Tensor({fan_in, fan_out}, std::move(values));
+}
 
-            for (unsigned int j = 0; j < og.getshape()[1]; j++) {
-                for (unsigned int k = 0; k < og.getshape()[0]; k++) {
-                    productdata[j] += (*og)(k, j) * (*this)(k);
-                }
-            }
+// ---------------------------------------------------------------------------
+// Shape queries and element access
+// ---------------------------------------------------------------------------
 
-            product = Tensor<T>(productdata);
-        }
+template <class T>
+std::size_t Tensor<T>::dim(std::size_t axis) const {
+    if (axis >= shape_.size()) throw std::out_of_range("axis out of range");
+    return shape_[axis];
+}
 
-        else if (og.dimension() == 2 && this->dimension() == 2) {
-            vector<vector<T>> productdata(
-                this->getshape()[0],
-                vector<T>(og.getshape()[1], 0)
-            );
+template <class T>
+T Tensor<T>::item() const {
+    if (data_.size() != 1) throw std::invalid_argument("item() requires a tensor with one element");
+    return data_[0];
+}
 
-            if (this->getshape()[1] != og.getshape()[0])
-                throw invalid_argument("Inner dimensions must match for matmul");
+template <class T>
+const T& Tensor<T>::operator()(std::size_t i) const {
+    if (ndim() != 1) throw std::invalid_argument("single index requires a 1D tensor");
+    if (i >= shape_[0]) throw std::out_of_range("index out of bounds");
+    return data_[i * strides_[0]];
+}
 
-            for (unsigned int i = 0; i < og.getshape()[1]; i++) {
-                for (unsigned int j = 0; j < this->getshape()[0]; j++) {
-                    for (unsigned int k = 0; k < this->getshape()[1]; k++) {
-                        productdata[j][i] += (*this)(j, k) * og(k, i);
-                    }
-                }
-            }
+template <class T>
+T& Tensor<T>::operator()(std::size_t i) {
+    return const_cast<T&>(static_cast<const Tensor&>(*this)(i));
+}
 
-            product = Tensor<T>(productdata);
-        }
+template <class T>
+const T& Tensor<T>::operator()(std::size_t i, std::size_t j) const {
+    if (ndim() != 2) throw std::invalid_argument("two indices require a 2D tensor");
+    if (i >= shape_[0] || j >= shape_[1]) throw std::out_of_range("index out of bounds");
+    return data_[i * strides_[0] + j * strides_[1]];
+}
 
-        else {
-            throw invalid_argument("Unsupported tensor rank for matmul");
-        }
+template <class T>
+T& Tensor<T>::operator()(std::size_t i, std::size_t j) {
+    return const_cast<T&>(static_cast<const Tensor&>(*this)(i, j));
+}
 
-        return product;
-    }
+// ---------------------------------------------------------------------------
+// Shape manipulation
+// ---------------------------------------------------------------------------
 
-    T operator()(unsigned int i) const {
-        if (this->dimension() == 1) {
-            unsigned int index = stride[0] * i;
-            if (index < data.size())
-                return data[index];
-            else
-                throw out_of_range("index out of bounds");
-        }
-        else {
-            throw invalid_argument("missing argument for 2D tensor");
-        }
-    }
+template <class T>
+void Tensor<T>::reshape(const Shape& new_shape) {
+    validate_shape(new_shape);
+    if (count(new_shape) != data_.size())
+        throw std::invalid_argument("New shape incompatible with data size");
+    shape_ = new_shape;
+    strides_ = compute_strides(shape_);
+}
 
-    T operator()(unsigned int i, unsigned int j) const {
-        if (this->dimension() == 2) {
-            unsigned int index = i * stride[0] + j * stride[1];
-            if (i < shape[0] && j < shape[1])
-                return data[index];
-            else
-                throw out_of_range("index out of bounds");
-        }
-        else {
-            throw invalid_argument("too many arguments for 1D tensor");
-        }
-    }
+template <class T>
+void Tensor<T>::flatten() {
+    reshape({data_.size()});
+}
 
-    unsigned int dimension() const {
-        return shape.size();
-    }
+template <class T>
+Tensor<T> Tensor<T>::transpose() const {
+    if (ndim() == 0) throw std::invalid_argument("cannot transpose an empty tensor");
+    if (ndim() == 1) return *this;
 
-    vector<unsigned int> getshape() const {
-        return shape;
-    }
+    const std::size_t rows = shape_[0], cols = shape_[1];
+    std::vector<T> out(data_.size());
+    for (std::size_t i = 0; i < rows; ++i)
+        for (std::size_t j = 0; j < cols; ++j) out[j * rows + i] = data_[i * cols + j];
+    return Tensor({cols, rows}, std::move(out));
+}
 
-    unsigned int sized(unsigned int t) const {
-        return shape[t];
-    }
+// ---------------------------------------------------------------------------
+// Linear algebra
+// ---------------------------------------------------------------------------
 
-    void flatten() {
-        if (this->dimension() != 2)
-            throw invalid_argument("Flatten can only implemented for 2D tensors");
+template <class T>
+Tensor<T> Tensor<T>::matmul(const Tensor& rhs) const {
+    if (ndim() == 0 || rhs.ndim() == 0)
+        throw std::invalid_argument("matmul on an empty tensor");
 
-        original_shape = shape;
-        is_flattened = true;
+    // Treat a left vector as a 1 x k row and a right vector as a k x 1 column,
+    // run one general (m x k)(k x n) routine, then give the result its natural rank.
+    const std::size_t m = (ndim() == 1) ? 1 : shape_[0];
+    const std::size_t k = (ndim() == 1) ? shape_[0] : shape_[1];
+    const std::size_t k2 = rhs.shape_[0];
+    const std::size_t n = (rhs.ndim() == 1) ? 1 : rhs.shape_[1];
 
-        shape = { shape[0] * shape[1] };
-        stride = { 1 };
-    }
+    if (k != k2) throw std::invalid_argument("Inner dimensions must match for matmul");
 
-    void unflatten() {
-        if (!is_flattened)
-            throw invalid_argument("Tensor was not flattened");
-
-        shape = original_shape;
-        stride = { shape[1], 1 };
-
-        is_flattened = false;
-        original_shape.clear();
-    }
-
-    void reshape(vector<unsigned int> newShape) {
-        if (this->dimension() == 2) {
-            if (newShape.size() == 2) {
-                if (newShape[0] * newShape[1] != this->data.size())
-                    throw invalid_argument("New shape incompatible with data size");
-
-                shape = newShape;
-                stride = { newShape[1], 1 };
-            }
-            else if (newShape.size() == 1) {
-                if (newShape[0] != this->data.size())
-                    throw invalid_argument("New shape incompatible with data size");
-
-                flatten();
-            }
-            else {
-                throw invalid_argument("New shape must be 1D or 2D");
-            }
-        }
-
-        else if (this->dimension() == 1) {
-            if (newShape.size() == 2) {
-                if (this->data.size() != newShape[0] * newShape[1])
-                    throw invalid_argument("New shape incompatible with data size");
-
-                shape = newShape;
-                stride = { newShape[1], 1 };
-            }
-            else {
-                throw invalid_argument("New Shape must be 2D");
-            }
-        }
-
-        else {
-            throw invalid_argument("cannot reshape an ND tensor");
+    std::vector<T> out(m * n, T(0));
+    // i-k-j loop order: the inner loop walks rhs and out row-contiguously.
+    for (std::size_t i = 0; i < m; ++i) {
+        T* out_row = &out[i * n];
+        for (std::size_t p = 0; p < k; ++p) {
+            const T a = data_[i * k + p];
+            const T* rhs_row = &rhs.data_[p * n];
+            for (std::size_t j = 0; j < n; ++j) out_row[j] += a * rhs_row[j];
         }
     }
 
-    unsigned int num_elements() const {
-        if (this->dimension() == 1)
-            return shape[0];
-        else if (this->dimension() == 2)
-            return shape[0] * shape[1];
-        else
-            return data.size();
+    Shape out_shape;
+    if (ndim() == 2 && rhs.ndim() == 2) out_shape = {m, n};
+    else if (ndim() == 2)               out_shape = {m};  // matrix . vector
+    else if (rhs.ndim() == 2)           out_shape = {n};  // vector . matrix
+    else                                out_shape = {1};  // dot product
+    return Tensor(std::move(out_shape), std::move(out));
+}
+
+// ---------------------------------------------------------------------------
+// Element-wise arithmetic
+// ---------------------------------------------------------------------------
+
+template <class T>
+Tensor<T> Tensor<T>::operator+(const Tensor& o) const {
+    return zip(o, [](T a, T b) { return a + b; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator-(const Tensor& o) const {
+    return zip(o, [](T a, T b) { return a - b; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator*(const Tensor& o) const {
+    return zip(o, [](T a, T b) { return a * b; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator/(const Tensor& o) const {
+    return zip(o, [](T a, T b) { return a / b; });
+}
+
+template <class T>
+Tensor<T> Tensor<T>::operator+(T s) const {
+    return apply([s](T x) { return x + s; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator-(T s) const {
+    return apply([s](T x) { return x - s; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator*(T s) const {
+    return apply([s](T x) { return x * s; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator/(T s) const {
+    return apply([s](T x) { return x / s; });
+}
+template <class T>
+Tensor<T> Tensor<T>::operator-() const {
+    return apply([](T x) { return -x; });
+}
+
+template <class T>
+Tensor<T>& Tensor<T>::operator+=(const Tensor& o) {
+    zip_inplace(o, [](T& a, const T& b) { a += b; });
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator-=(const Tensor& o) {
+    zip_inplace(o, [](T& a, const T& b) { a -= b; });
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator*=(const Tensor& o) {
+    zip_inplace(o, [](T& a, const T& b) { a *= b; });
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator/=(const Tensor& o) {
+    zip_inplace(o, [](T& a, const T& b) { a /= b; });
+    return *this;
+}
+
+template <class T>
+Tensor<T>& Tensor<T>::operator+=(T s) {
+    for (T& x : data_) x += s;
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator-=(T s) {
+    for (T& x : data_) x -= s;
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator*=(T s) {
+    for (T& x : data_) x *= s;
+    return *this;
+}
+template <class T>
+Tensor<T>& Tensor<T>::operator/=(T s) {
+    for (T& x : data_) x /= s;
+    return *this;
+}
+
+// ---------------------------------------------------------------------------
+// Reductions
+// ---------------------------------------------------------------------------
+
+template <class T>
+T Tensor<T>::sum() const {
+    return std::accumulate(data_.begin(), data_.end(), T(0));
+}
+
+template <class T>
+Tensor<T> Tensor<T>::sum(std::size_t axis) const {
+    if (ndim() == 0) throw std::invalid_argument("cannot reduce an empty tensor");
+    if (axis >= ndim()) throw std::out_of_range("axis out of range");
+    if (ndim() == 1) return Tensor(sum());
+
+    const std::size_t rows = shape_[0], cols = shape_[1];
+    if (axis == 0) {
+        std::vector<T> out(cols, T(0));
+        for (std::size_t i = 0; i < rows; ++i)
+            for (std::size_t j = 0; j < cols; ++j) out[j] += data_[i * cols + j];
+        return Tensor(std::move(out));
     }
+    std::vector<T> out(rows, T(0));
+    for (std::size_t i = 0; i < rows; ++i)
+        for (std::size_t j = 0; j < cols; ++j) out[i] += data_[i * cols + j];
+    return Tensor(std::move(out));
+}
 
-    void fill(unsigned int rows, unsigned int cols, T filler = 0) {
-        data.assign(rows * cols, filler);
-        shape.clear();
-        stride.clear();
+template <class T>
+T Tensor<T>::mean() const {
+    if (data_.empty()) throw std::invalid_argument("cannot reduce an empty tensor");
+    return sum() / static_cast<T>(data_.size());
+}
 
-        if (rows == 1 && cols == 1) {
-            shape.push_back(1);
-            stride.push_back(1);
-        }
-        else {
-            shape.push_back(rows);
-            shape.push_back(cols);
-            stride.push_back(cols);
-            stride.push_back(1);
-        }
+template <class T>
+Tensor<T> Tensor<T>::mean(std::size_t axis) const {
+    Tensor total = sum(axis);  // validates axis
+    return total / static_cast<T>(shape_[axis]);
+}
+
+template <class T>
+std::size_t Tensor<T>::argmax() const {
+    if (data_.empty()) throw std::invalid_argument("argmax of an empty tensor");
+    return static_cast<std::size_t>(
+        std::distance(data_.begin(), std::max_element(data_.begin(), data_.end())));
+}
+
+template <class T>
+std::vector<std::size_t> Tensor<T>::argmax(std::size_t axis) const {
+    if (ndim() == 0) throw std::invalid_argument("argmax of an empty tensor");
+    if (axis >= ndim()) throw std::out_of_range("axis out of range");
+    if (ndim() == 1) return {argmax()};
+
+    const std::size_t rows = shape_[0], cols = shape_[1];
+    if (axis == 1) {  // best column in each row
+        std::vector<std::size_t> out(rows, 0);
+        for (std::size_t i = 0; i < rows; ++i)
+            for (std::size_t j = 1; j < cols; ++j)
+                if (data_[i * cols + j] > data_[i * cols + out[i]]) out[i] = j;
+        return out;
     }
+    std::vector<std::size_t> out(cols, 0);  // best row in each column
+    for (std::size_t j = 0; j < cols; ++j)
+        for (std::size_t i = 1; i < rows; ++i)
+            if (data_[i * cols + j] > data_[out[j] * cols + j]) out[j] = i;
+    return out;
+}
 
-    void fill(unsigned int elems, T filler = 0) {
-        data.assign(elems, filler);
-        shape = { elems };
-        stride = { 1 };
-    }
+// ---------------------------------------------------------------------------
+// Comparison and printing
+// ---------------------------------------------------------------------------
 
-    Tensor<T> operator+(const Tensor<T>& a) const {
-        if (a.shape != shape)
-            throw invalid_argument("element-wise operations are only defined for tensors of the same shape");
+template <class T>
+bool Tensor<T>::operator==(const Tensor& o) const {
+    return shape_ == o.shape_ && data_ == o.data_;
+}
 
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] += a.data[i];
+template <class T>
+bool Tensor<T>::allclose(const Tensor& o, T rtol, T atol) const {
+    if (shape_ != o.shape_) return false;
+    for (std::size_t i = 0; i < data_.size(); ++i)
+        if (std::abs(data_[i] - o.data_[i]) > atol + rtol * std::abs(o.data_[i])) return false;
+    return true;
+}
 
-        return result;
-    }
-
-    Tensor<T> operator-(const Tensor<T>& a) const {
-        if (a.shape != shape)
-            throw invalid_argument("Shapes must match");
-
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] -= a.data[i];
-
-        return result;
-    }
-
-    Tensor<T> operator/(const Tensor<T>& a) const {
-        if (a.shape != shape)
-            throw invalid_argument("Shapes must match");
-
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] /= a.data[i];
-
-        return result;
-    }
-
-    Tensor<T> operator*(const Tensor<T>& a) const {
-        if (a.shape != shape)
-            throw invalid_argument("Shapes must match");
-
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] *= a.data[i];
-
-        return result;
-    }
-
-    Tensor<T> operator+(T a) const {
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] += a;
-
-        return result;
-    }
-
-    Tensor<T> operator-(T a) const {
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] -= a;
-
-        return result;
-    }
-
-    Tensor<T> operator/(T a) const {
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] /= a;
-
-        return result;
-    }
-
-    Tensor<T> operator*(T a) const {
-        Tensor<T> result = *this;
-        for (unsigned int i = 0; i < data.size(); i++)
-            result.data[i] *= a;
-
-        return result;
-    }
-};
-
-template<typename T>
-ostream& operator<<(ostream& os, const Tensor<T>& t) {
-    if (t.dimension() == 1) {
+template <class T>
+std::ostream& operator<<(std::ostream& os, const Tensor<T>& t) {
+    const auto& d = t.data();
+    if (t.ndim() == 0) {
+        os << "[]";
+    } else if (t.ndim() == 1) {
         os << "[";
-        for (unsigned int i = 0; i < t.sized(0); ++i) {
-            os << t.data[i];
-            if (i != t.sized(0) - 1) os << ", ";
-        }
+        for (std::size_t i = 0; i < d.size(); ++i) os << d[i] << (i + 1 < d.size() ? ", " : "");
         os << "]";
-    }
-
-    else if (t.dimension() == 2) {
-        unsigned int rows = t.sized(0);
-        unsigned int cols = t.sized(1);
-
-        for (unsigned int i = 0; i < rows; ++i) {
+    } else {
+        const std::size_t rows = t.dim(0), cols = t.dim(1);
+        for (std::size_t i = 0; i < rows; ++i) {
             os << "[";
-            for (unsigned int j = 0; j < cols; ++j) {
-                os << t.data[i * cols + j];
-                if (j != cols - 1) os << ", ";
-            }
-            os << "]";
-            if (i != rows - 1) os << "\n";
+            for (std::size_t j = 0; j < cols; ++j)
+                os << d[i * cols + j] << (j + 1 < cols ? ", " : "");
+            os << "]" << (i + 1 < rows ? "\n" : "");
         }
     }
-
-    else {
-        os << "Tensor<" << typeid(T).name() << "> with shape {";
-        auto s = t.getshape();
-        for (unsigned int i = 0; i < s.size(); ++i) {
-            os << s[i];
-            if (i != s.size() - 1) os << ", ";
-        }
-        os << "} not supported for printing.";
-    }
-
     return os;
 }
+
+// ---------------------------------------------------------------------------
+// Explicit instantiation: the templates above are compiled once, here.
+// ---------------------------------------------------------------------------
+template class Tensor<float>;
+template class Tensor<double>;
+template std::ostream& operator<<(std::ostream&, const Tensor<float>&);
+template std::ostream& operator<<(std::ostream&, const Tensor<double>&);
